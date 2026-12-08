@@ -3153,6 +3153,12 @@ const EXCHANGE_HOURS = {
 // Labor Day" in the badge. Format: "MM-DD:Name" (annual) or
 // "YYYY-MM-DD:Name" (movable holidays for 2026). Best-effort coverage.
 const EXCHANGE_HOLIDAYS = __EXCHANGE_HOLIDAYS_JSON__;
+const EXTRA_TRADING_DAYS = __EXTRA_TRADING_DAYS_JSON__;
+function _scheduledTradeDay(country, d, info) {
+    const iso = d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2, '0')
+        + '-' + String(d.getDate()).padStart(2, '0');
+    return info.days.includes(d.getDay()) || (EXTRA_TRADING_DAYS[country] || []).includes(iso);
+}
 // Markets that move a weekend holiday to the next business day.
 const _IN_LIEU_MONDAY = __IN_LIEU_MONDAY_JSON__;
 const _IN_LIEU_NEAREST = __IN_LIEU_NEAREST_JSON__;
@@ -3286,7 +3292,7 @@ function _checkHolidayDataFreshness() {
                 + "Buddha's Birthday, Diwali) only go through " + maxYear
                 + '. ' + curY + ' is missing — those markets may show the wrong '
                 + 'open/closed status on holidays. Update EXCHANGE_HOLIDAYS in '
-                + 'dashboard.py. (Easter-based holidays are computed automatically.)';
+                + 'market_calendar.py. (Easter-based holidays are computed automatically.)';
         } else if (curY === maxYear && curM >= 10) {
             msg = 'Lunar / Islamic holiday dates only go through ' + maxYear
                 + '. Add ' + (curY + 1) + ' dates before year-end so early-'
@@ -3333,7 +3339,7 @@ function getExchangeStatus(exCode) {
     const [ch, cm] = info.close.split(':').map(Number);
     const openMins = oh * 60 + om;
     const closeMins = ch * 60 + cm;
-    const isTradeDay = info.days.includes(day);
+    const isTradeDay = _scheduledTradeDay(exCode, exTime, info);
     const holidayName = _exchangeHolidayName(exTime, EXCHANGE_HOLIDAYS[exCode], exCode);
     const isHoliday = holidayName !== null;
     // Lunch break (mostly Asian markets). When defined, the trading
@@ -3404,7 +3410,7 @@ function getExchangeStatus(exCode) {
             const minsToLunch = lunchStartMins - exMins;
             return {
                 isOpen: true,
-                label: 'OPEN',
+                label: EXCHANGE_HOLIDAYS[exCode] ? 'OPEN' : 'OPEN · holidays unverified',
                 detail: info.name + ' · lunch break in ' + fmtCountdown(minsToLunch)
                     + ' (' + localLunchStartStr + '–' + localLunchEndStr + ' local)'
             };
@@ -3412,7 +3418,7 @@ function getExchangeStatus(exCode) {
         const minsLeft = closeMins - exMins;
         return {
             isOpen: true,
-            label: 'OPEN',
+            label: EXCHANGE_HOLIDAYS[exCode] ? 'OPEN' : 'OPEN · holidays unverified',
             detail: info.name + ' · closes in ' + fmtCountdown(minsLeft)
                 + ' (at ' + localCloseStr + ' local)'
         };
@@ -3424,7 +3430,7 @@ function getExchangeStatus(exCode) {
             for (let i = 1; i <= 14; i++) {
                 nextDate = new Date(exTime);
                 nextDate.setDate(exTime.getDate() + i);
-                if (info.days.includes(nextDate.getDay())
+                if (_scheduledTradeDay(exCode, nextDate, info)
                     && !_isExchangeHoliday(nextDate, EXCHANGE_HOLIDAYS[exCode], exCode)) {
                     break;
                 }
@@ -3436,7 +3442,7 @@ function getExchangeStatus(exCode) {
             for (let i = 1; i <= 14; i++) {
                 nextDate = new Date(exTime);
                 nextDate.setDate(exTime.getDate() + i);
-                if (info.days.includes(nextDate.getDay())
+                if (_scheduledTradeDay(exCode, nextDate, info)
                     && !_isExchangeHoliday(nextDate, EXCHANGE_HOLIDAYS[exCode], exCode)) {
                     break;
                 }
@@ -3680,6 +3686,7 @@ function toggleTheme(skipSave) {
 let _STOCK_HISTORY = {};
 let _STOCK_CURRENCY = {};
 let _STOCK_HISTORY_FETCH = null;   // Promise — coalesces concurrent calls
+let _STOCK_HISTORY_FETCH_DAYS = 0; // window that in-flight fetch will yield
 let _STOCK_HISTORY_LOADED = false;
 (function _loadCurrency() {
     try {
@@ -3687,20 +3694,38 @@ let _STOCK_HISTORY_LOADED = false;
         if (curEl) _STOCK_CURRENCY = JSON.parse(curEl.textContent || '{}');
     } catch (e) { console.warn('chart-currency parse failed', e); }
 })();
-function _ensureStockHistory() {
-    if (_STOCK_HISTORY_LOADED) return Promise.resolve(_STOCK_HISTORY);
-    if (_STOCK_HISTORY_FETCH)  return _STOCK_HISTORY_FETCH;
-    _STOCK_HISTORY_FETCH = fetch('/api/history?days=365')
+// Window currently held in _STOCK_HISTORY. The first paint pulls a
+// year; picking 3Y/5Y/10Y/ALL re-fetches a deeper one, so the common
+// case still ships the small payload.
+let _STOCK_HISTORY_DAYS = 0;
+const _HISTORY_MAX_DAYS = 7300;    // ALL — 20y, matches the API cap
+
+function _ensureStockHistory(days) {
+    const want = Math.min(Number(days) || 365, _HISTORY_MAX_DAYS);
+    if (_STOCK_HISTORY_LOADED && _STOCK_HISTORY_DAYS >= want) {
+        return Promise.resolve(_STOCK_HISTORY);
+    }
+    // A deeper request supersedes an in-flight shallower one.
+    if (_STOCK_HISTORY_FETCH && _STOCK_HISTORY_FETCH_DAYS >= want) {
+        return _STOCK_HISTORY_FETCH;
+    }
+    _STOCK_HISTORY_FETCH_DAYS = want;
+    _STOCK_HISTORY_FETCH = fetch('/api/history?days=' + want)
         .then(r => r.ok ? r.json() : {})
         .then(data => {
             _STOCK_HISTORY = data || {};
             _STOCK_HISTORY_LOADED = true;
+            _STOCK_HISTORY_DAYS = want;
             return _STOCK_HISTORY;
         })
         .catch(err => {
             console.warn('history fetch failed', err);
-            _STOCK_HISTORY = {};
+            // Keep whatever shallower data we already had, but record
+            // the window as attempted: setGraphRange re-requests until
+            // the held window covers the range, and a retry loop on a
+            // failing endpoint would spin forever.
             _STOCK_HISTORY_LOADED = true;
+            _STOCK_HISTORY_DAYS = Math.max(_STOCK_HISTORY_DAYS, want);
             return _STOCK_HISTORY;
         })
         .finally(() => { _STOCK_HISTORY_FETCH = null; });
@@ -3866,17 +3891,21 @@ function _setChartHoverData(tk, hist, winStart, winEnd, sharedMin, sharedMax) {
 }
 
 function setGraphRange(range, skipSave) {
-    // History is fetched on demand from /api/history. If it hasn't
-    // arrived yet, defer the render — the active timescale pill is
-    // still updated immediately so the UI feels responsive.
-    if (!_STOCK_HISTORY_LOADED) {
+    const isAll = (range === 'all' || range === 'ALL');
+    // How deep the payload must be for this range. ALL asks for
+    // everything; a fixed range asks for its own span.
+    const needDays = isAll ? _HISTORY_MAX_DAYS
+                           : Math.max(parseInt(range, 10) || 365, 365);
+    // History is fetched on demand from /api/history. If the window we
+    // hold is too shallow, defer the render — the active timescale pill
+    // is still updated immediately so the UI feels responsive.
+    if (!_STOCK_HISTORY_LOADED || _STOCK_HISTORY_DAYS < needDays) {
         document.querySelectorAll('.graph-range-pill').forEach(p => {
             p.classList.toggle('active', String(p.dataset.range) === String(range));
         });
-        _ensureStockHistory().then(() => setGraphRange(range, skipSave));
+        _ensureStockHistory(needDays).then(() => setGraphRange(range, skipSave));
         return;
     }
-    const isAll = (range === 'all' || range === 'ALL');
     const todayIso = new Date().toISOString().slice(0, 10);
     let cutoffIso = null;
     if (!isAll) {
@@ -4595,12 +4624,15 @@ try:
     JS = JS.replace("__EXCHANGE_HOLIDAYS_JSON__",
                     _json_hol.dumps(_mc_hol.EXCHANGE_HOLIDAYS,
                                     ensure_ascii=False, sort_keys=True))
+    JS = JS.replace("__EXTRA_TRADING_DAYS_JSON__",
+                    _json_hol.dumps(_mc_hol.EXTRA_TRADING_DAYS))
     JS = JS.replace("__IN_LIEU_MONDAY_JSON__",
                     _json_hol.dumps(sorted(_mc_hol._IN_LIEU_NEXT_MONDAY)))
     JS = JS.replace("__IN_LIEU_NEAREST_JSON__",
                     _json_hol.dumps(sorted(_mc_hol._IN_LIEU_NEAREST_WEEKDAY)))
 except Exception as _e:      # never break the page over the badge
     JS = JS.replace("__EXCHANGE_HOLIDAYS_JSON__", "{}")
+    JS = JS.replace("__EXTRA_TRADING_DAYS_JSON__", "{}")
     JS = JS.replace("__IN_LIEU_MONDAY_JSON__", "[]")
     JS = JS.replace("__IN_LIEU_NEAREST_JSON__", "[]")
 
@@ -6280,7 +6312,10 @@ body.view-only .news-extend-btn                    {{ display: none !important; 
                 <button type="button" class="density-pill graph-range-pill active" data-range="90"  onclick="setGraphRange(90)">3M</button>
                 <button type="button" class="density-pill graph-range-pill" data-range="180" onclick="setGraphRange(180)">6M</button>
                 <button type="button" class="density-pill graph-range-pill" data-range="365" onclick="setGraphRange(365)">1Y</button>
-                <button type="button" class="density-pill graph-range-pill" data-range="all" onclick="setGraphRange('all')">ALL</button>
+                <button type="button" class="density-pill graph-range-pill" data-range="1095" onclick="setGraphRange(1095)">3Y</button>
+                <button type="button" class="density-pill graph-range-pill" data-range="1825" onclick="setGraphRange(1825)">5Y</button>
+                <button type="button" class="density-pill graph-range-pill" data-range="3650" onclick="setGraphRange(3650)">10Y</button>
+                <button type="button" class="density-pill graph-range-pill" data-range="all" onclick="setGraphRange('all')">MAX</button>
             </span>
             <button type="button" class="density-pill graph-indexed-btn" id="chart-indexed-btn"
                     onclick="toggleChartIndexed()"
@@ -6289,8 +6324,8 @@ body.view-only .news-extend-btn                    {{ display: none !important; 
             </button>
             <button type="button" class="density-pill graph-backfill-btn" id="price-backfill-btn"
                     onclick="backfillPrices()"
-                    title="Pull 1 year of daily price history for every watched stock from stockanalysis.com / Yahoo / Naver / TMX. Runs once in the background; charts update on completion.">
-                <span class="mini-spinner"></span> ⟳ Update 1y history
+                    title="Pull up to 10 years of daily price history for every watched stock from stockanalysis.com / Yahoo / Naver / TMX / AFX / SEM. Each source gives what it has. Runs once in the background; charts update on completion.">
+                <span class="mini-spinner"></span> ⟳ Update history
             </button>
         </span>
     </div>
@@ -6665,12 +6700,12 @@ function _updateRefreshScopeLabels() {{
         if (targets.short) {{
             bf.innerHTML = '<span class="mini-spinner"></span> ⟳ 1y history: ' + targets.short;
             bf.setAttribute('title',
-                'Pull 1 year of daily price history for ' + targets.label
+                'Pull up to 10 years of daily price history for ' + targets.label
                 + '. Runs in the background; charts update on completion.');
         }} else {{
-            bf.innerHTML = '<span class="mini-spinner"></span> ⟳ Update 1y history';
+            bf.innerHTML = '<span class="mini-spinner"></span> ⟳ Update history';
             bf.setAttribute('title',
-                'Pull 1 year of daily price history for every watched stock from stockanalysis.com / Yahoo / Naver / TMX. Runs once in the background; charts update on completion.');
+                'Pull up to 10 years of daily price history for every watched stock from stockanalysis.com / Yahoo / Naver / TMX. Runs once in the background; charts update on completion.');
         }}
     }}
 }}
@@ -6905,7 +6940,9 @@ function backfillPrices() {{
     // every watched stock.
     const targets = (typeof _getRefreshTargets === 'function')
         ? _getRefreshTargets() : {{ tickers: [], label: '', short: '' }};
-    const body = {{ days: 365 }};
+    // Pull as deep a series as each source will give. Sources cap
+    // themselves; asking for 10y costs no more where they don't.
+    const body = {{ days: 3650 }};
     if (targets.tickers && targets.tickers.length) {{
         body.tickers = targets.tickers;
     }}
@@ -6966,18 +7003,18 @@ function backfillPrices() {{
                         .catch(() => {{
                             clearInterval(poll);
                             btn.classList.remove('busy');
-                            btn.innerHTML = '⟳ Update 1y history';
+                            btn.innerHTML = '⟳ Update history';
                         }});
                 }}, 1500);
             }} else {{
                 btn.classList.remove('busy');
-                btn.innerHTML = '⟳ Update 1y history';
+                btn.innerHTML = '⟳ Update history';
                 showProgress(false);
             }}
         }})
         .catch(() => {{
             btn.classList.remove('busy');
-            btn.innerHTML = '⟳ Update 1y history';
+            btn.innerHTML = '⟳ Update history';
             showProgress(false);
         }});
 }}

@@ -3562,6 +3562,11 @@ _MCAP_PRICE_CCY: dict = {}
 # source incorrectly labels share capital as market capital.
 _MCAP_PRICE_VALUE: dict = {}
 
+#: Distinct sessions a vendor must repeat a >50% re-rating before we
+#: believe it. Guards against a one-off ticker/board mismatch while
+#: still letting a genuine split through instead of freezing forever.
+_PRICE_JUMP_CONFIRMATIONS = 3
+
 # Official UZSE security master: URTS has 374,792,100 ordinary shares.  The
 # Stockscope "Market Cap" field is its UZS 236.1bn *share capital* (par value
 # × shares), not equity market value; use current price × shares instead.
@@ -4707,15 +4712,16 @@ def jse_previous_close_expected(day, now=None):
 
 def _is_trading_day(ex: str, d, week_days: set) -> bool:
     """Weekday within the market's trading week AND not a holiday."""
-    if d.weekday() not in week_days:
-        return False
     try:
         import market_calendar as _mc
-        if _mc.is_holiday(ex, d.date() if hasattr(d, "date") else d):
+        day = d.date() if hasattr(d, "date") else d
+        if _mc.is_holiday(ex, day):
             return False
+        if _mc.is_extra_trading_day(ex, day):
+            return True
     except Exception:
-        pass   # no calendar data → treat as a normal trading day
-    return True
+        pass   # no calendar data → use the normal trading week
+    return d.weekday() in week_days
 
 
 def market_is_open(exchange: str, now=None) -> bool:
@@ -5039,6 +5045,9 @@ def prewarm_bulk_caches(stocks: list) -> None:
     exch = {(s.get("exchange") or "").upper() for s in (stocks or [])}
     exch.discard("")
     tasks = []
+    if "SEM" in exch:
+        from mauritius import securities as mcb_securities
+        tasks.append(mcb_securities)
     if "SGX" in exch:
         tasks.append(_fetch_sgx_bulk)
     if "KLSE" in exch:
@@ -5422,11 +5431,14 @@ def _fetch_price_scrape(stock: dict, config: dict) -> Optional[tuple]:
         m = re.search(
             r"([A-Z][A-Z0-9-]{0,11})\s+"
             r"([0-9][\d,]*\.?\d*)\s*₮\s*"
-            r"-?[\d.,]+\s*\(\s*(-?\d+\.?\d*)\s*%\s*\)",
+            r"[+-]?[\d.,]+\s*₮?\s*\(\s*([+-]?\d+\.?\d*)\s*%\s*\)",
             text,
         )
         if not m:
             logger.warning("  → MSE: no price match for %s", ticker)
+            return None
+        if m.group(1) != ticker.upper():
+            logger.warning('MSE quote identity mismatch for %s: %s', ticker, m.group(1))
             return None
         try:
             price = float(m.group(2).replace(",", ""))
@@ -6106,8 +6118,13 @@ def _sem_slug(name: str) -> str:
 def _sem_shares_table() -> dict[str, tuple[float, float]]:
     # Every stock uses the same page. Single-flight prevents concurrent
     # refresh workers from overwhelming SEM with identical requests.
-    with _SEM_TABLE_LOCK:
+    # Never let one stalled exchange occupy the whole refresh worker pool.
+    if not _SEM_TABLE_LOCK.acquire(timeout=10):
+        return {}
+    try:
         return _load_sem_shares_table()
+    finally:
+        _SEM_TABLE_LOCK.release()
 
 
 def _fetch_sem_board(board: str) -> str:
@@ -6120,7 +6137,7 @@ def _fetch_sem_board(board: str) -> str:
         ctx.verify_mode = _ssl.CERT_NONE
         req = urllib.request.Request(
             _SEM_BASE + path, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
             return resp.read().decode("utf-8", errors="replace")
     except Exception as e:
         logger.warning("SEM %s trading-quotes fetch failed: %s", board, e)
@@ -6131,8 +6148,8 @@ def _fetch_sem_board(board: str) -> str:
         import subprocess
         return subprocess.run(
             ['curl', '--fail', '--silent', '--show-error', '--location',
-             '--connect-timeout', '5', '--max-time', '20', _SEM_BASE + path],
-            capture_output=True, text=True, timeout=22, check=True).stdout
+             '--connect-timeout', '3', '--max-time', '8', _SEM_BASE + path],
+            capture_output=True, text=True, timeout=10, check=True).stdout
     except Exception as fallback_error:
         logger.warning('SEM %s fallback failed: %s', board, fallback_error)
         return ""
@@ -6194,16 +6211,21 @@ def _parse_sem_board(html: str, out: dict) -> int:
 def _load_sem_shares_table() -> dict[str, tuple[float, float]]:
     import time as _t
     now = _t.time()
-    if now - _SEM_TABLE_CACHE["ts"] < 30 and not _SEM_TABLE_CACHE["data"]:
+    if now - _SEM_TABLE_CACHE["ts"] < 300 and not _SEM_TABLE_CACHE["data"]:
         return {}  # short failure cooldown for queued workers
     if now - _SEM_TABLE_CACHE["ts"] < 300 and _SEM_TABLE_CACHE["data"]:
         return _SEM_TABLE_CACHE["data"]
 
     out: dict[str, tuple[float, float]] = {}
     counts = []
-    for board in _SEM_BOARDS:
-        counts.append(f"{board}={_parse_sem_board(_fetch_sem_board(board), out)}")
-    _SEM_TABLE_CACHE["ts"] = now
+    # Fetch independent boards concurrently; parse sequentially into the cache.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=len(_SEM_BOARDS)) as pool:
+        pages = list(pool.map(_fetch_sem_board, _SEM_BOARDS))
+    for board, page in zip(_SEM_BOARDS, pages):
+        counts.append(f"{board}={_parse_sem_board(page, out)}")
+    # Start cooldown on completion, not before a potentially slow request.
+    _SEM_TABLE_CACHE["ts"] = _t.time()
     _SEM_TABLE_CACHE["data"] = out
     logger.info("SEM quotes: %s (%d keys)", " ".join(counts), len(out))
     return out
@@ -6678,6 +6700,39 @@ def _fetch_price_hk_tencent(stock):
         return None
 
 
+def _fetch_price_uae(stock):
+    """TradingView's dated AED daily bar, including its published daily move."""
+    import math
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+    exchange, ticker = stock['exchange'].upper(), stock['ticker'].upper()
+    if exchange not in ('ADX', 'DFM'):
+        return None
+    symbol = exchange + ':' + ('ETISALAT' if (exchange, ticker) == ('ADX', 'EAND') else ticker)
+    payload = {'symbols':{'tickers':[symbol], 'query':{'types':[]}},
+               'columns':['close','change','currency','time']}
+    try:
+        req = urllib.request.Request('https://scanner.tradingview.com/global/scan',
+            data=json.dumps(payload).encode(), headers={'Content-Type':'application/json','User-Agent':'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=12) as response:
+            rows = json.loads(response.read()).get('data') or []
+        if len(rows) != 1 or rows[0].get('s') != symbol:
+            return None
+        price, change, ccy, stamp = rows[0]['d']
+        price, change = float(price), float(change)
+        observed = datetime.fromtimestamp(float(stamp), timezone.utc)
+        day = observed.astimezone(ZoneInfo('Asia/Dubai')).date().isoformat()
+        expected = most_recent_completed_session(exchange)
+        if (ccy != 'AED' or price <= 0 or not all(math.isfinite(x) for x in (price, change))
+                or observed > datetime.now(timezone.utc) + timedelta(minutes=5)
+                or (expected and day < expected)):
+            return None
+        return price, round(change, 2), ccy, day
+    except Exception as exc:
+        logger.info('UAE dated quote failed for %s: %s', symbol, exc)
+        return None
+
+
 def fetch_prices(stock: dict, db: Database, config: dict,
                  bulk: bool = False) -> bool:
     """
@@ -6692,6 +6747,30 @@ def fetch_prices(stock: dict, db: Database, config: dict,
     """
     ticker = stock["ticker"]
     exchange = stock["exchange"]
+
+    if exchange.upper() == 'SEM':
+        from mauritius import quote as mcb_quote
+        quote = mcb_quote(stock)
+        if not quote:
+            logger.warning('No dated MCB quote for %s; retaining last observation', ticker)
+            return False
+        price, change, ccy, day, source = quote
+        latest = db.get_latest_price(ticker, exchange)
+        if latest and latest['snapshot_at'][:10] > day:
+            return False
+        return db.insert_price(ticker, exchange, price, change, ccy, source,
+                               snapshot_date=day, observed_live=True)
+
+    if exchange.upper() in ('ADX', 'DFM'):
+        quote = _fetch_price_uae(stock)
+        if quote:
+            price, change, ccy, day = quote
+            latest = db.get_latest_price(ticker, exchange)
+            if latest and latest['snapshot_at'] > day:
+                return False
+            return db.insert_price(ticker, exchange, price, change, ccy,
+                'https://scanner.tradingview.com/global/scan',
+                snapshot_date=day, observed_live=True)
 
     if exchange.upper() == 'HKSE':
         quote = _fetch_price_hk_tencent(stock)
@@ -6916,6 +6995,10 @@ def fetch_prices(stock: dict, db: Database, config: dict,
     # Tier 1 — Per-exchange dedicated free sources. Picked because
     # they're fast (server-rendered HTML or one-shot JSON) and don't
     # throttle.
+    if result is None and ex_upper == 'MSE':
+        result = _fetch_price_scrape(stock, config)
+        if result:
+            source_url = stock.get('price_url', '')
     if result is None and ex_upper == "UZSE":
         logger.info("PRICE Fondbozori official chart feed: %s", ticker)
         result = _fetch_price_fondbozori(stock, db)
@@ -7109,11 +7192,38 @@ def fetch_prices(stock: dict, db: Database, config: dict,
                 implied_move = (candidate - prior) / prior * 100.0
                 vendor_move = float(result[1] or 0.0)
                 if abs(implied_move) > 50 and abs(vendor_move) < 20:
-                    logger.warning(
-                        "  → Rejected implausible price for %s: %.4f vs "
-                        "prior %.4f (%+.1f%% implied, %+.1f%% vendor)",
-                        ticker, candidate, prior, implied_move, vendor_move)
-                    result = None
+                    # A share split has exactly this signature: the price
+                    # drops ~90% while the vendor still reports a small
+                    # daily move. Holding the old close "pending the next
+                    # verified close" never resolves, because the prior
+                    # close we compare against is the stale pre-split one
+                    # — so the quote is rejected again every day, forever.
+                    # Sonatel (SNTS:BRVM) sat frozen at a pre-split 43,395
+                    # XOF for six weeks against a live 4,000.
+                    # Count how many distinct sessions have been rejected
+                    # this way; once the vendor has insisted several days
+                    # running, the re-rating is real and we take it.
+                    _rk = f"pricejump:{exchange}:{ticker}"
+                    _seen = set(filter(None,
+                                       (db.get_setting(_rk, "") or "").split(",")))
+                    _seen.add(today_iso)
+                    if len(_seen) >= _PRICE_JUMP_CONFIRMATIONS:
+                        logger.warning(
+                            "  → Accepting re-rated price for %s after %d "
+                            "rejected sessions: %.4f (was %.4f). Prior "
+                            "history predates the corporate action.",
+                            ticker, len(_seen), candidate, prior)
+                        db.set_setting(_rk, "")
+                    else:
+                        logger.warning(
+                            "  → Rejected implausible price for %s: %.4f vs "
+                            "prior %.4f (%+.1f%% implied, %+.1f%% vendor) "
+                            "[session %d/%d]",
+                            ticker, candidate, prior, implied_move,
+                            vendor_move, len(_seen),
+                            _PRICE_JUMP_CONFIRMATIONS)
+                        db.set_setting(_rk, ",".join(sorted(_seen)[-8:]))
+                        result = None
         except Exception:
             pass
 
@@ -7157,7 +7267,7 @@ def fetch_prices(stock: dict, db: Database, config: dict,
     # actually display, so prefer it whenever we have a prior close.
     # KASE's trading table supplies the session change. A stored older quote
     # may be days old or a reference valuation rather than the prior close.
-    if (result and ex_upper not in ("IDX", "KASE")
+    if (result and ex_upper not in ("IDX", "KASE", "MSE")
             and source_url != "https://markets.ft.com/data"):
         try:
             from datetime import datetime as _dt_cp
@@ -7231,7 +7341,12 @@ def _backfill_yahoo(yahoo_ticker: str, days: int = 365) -> Optional[list]:
     # History uses its own minimal-header curl transport. A 429 from
     # live quotes must not suppress this independently working endpoint.
     import time as _t
-    rng = "1y" if days >= 300 else ("6mo" if days >= 150 else "3mo")
+    # Yahoo's accepted range tokens. The ladder has to reach past 1y
+    # or a 10y request silently came back with twelve months, which
+    # capped every Yahoo-sourced chart at a year.
+    rng = ("10y" if days >= 3000 else "5y" if days >= 1500 else
+           "2y"  if days >= 600  else "1y" if days >= 300 else
+           "6mo" if days >= 150  else "3mo")
     qt = urllib.parse.quote(yahoo_ticker)
     now = int(_t.time())
     p1 = now - int(days) * 86400
@@ -7939,6 +8054,108 @@ def _backfill_sem(stock: dict, days: int = 365) -> Optional[list]:
     return out or None
 
 
+# ── BRVM history via Sikafinance ─────────────────────────────────────
+# brvm.org publishes only a current quote per security — no chart, no
+# export — so the four BRVM names we track could never accumulate more
+# history than the monitor happened to observe. Sikafinance covers the
+# whole exchange and its history page calls a plain JSON endpoint:
+#   POST /api/general/GetHistos {ticker, datedeb, datefin, xperiod}
+# Daily rows (xperiod=0) are capped at three months per request —
+# asking wider returns {"error": "toolong"} — so walk the window back
+# in ~90-day steps. Its own tickers are ours plus a country suffix
+# (SNTS.sn, ETIT.tg, ORAC.ci), which we resolve off the page's security
+# dropdown rather than hardcoding.
+_SIKA_BASE = "https://www.sikafinance.com"
+_SIKA_CODES: dict = {"ts": 0.0, "data": {}}
+_SIKA_CODES_LOCK = _threading.Lock()
+
+
+def _sika_codes() -> dict[str, str]:
+    """{TICKER: TICKER.cc} for every security Sikafinance lists."""
+    import time as _t
+    with _SIKA_CODES_LOCK:
+        if _SIKA_CODES["data"] and _t.time() - _SIKA_CODES["ts"] < 86400:
+            return _SIKA_CODES["data"]
+        try:
+            req = urllib.request.Request(
+                _SIKA_BASE + "/marches/historiques/SNTS.sn",
+                headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                html = r.read().decode("utf-8", errors="replace")
+        except Exception as e:
+            logger.info("Sikafinance code list failed: %s", e)
+            return _SIKA_CODES["data"]
+        out = {}
+        for code in re.findall(r'<option value="([A-Z0-9]+\.[a-z]{2})">', html):
+            out.setdefault(code.split(".")[0].upper(), code)
+        if out:
+            _SIKA_CODES.update(ts=_t.time(), data=out)
+        return _SIKA_CODES["data"]
+
+
+def _backfill_sikafinance(stock: dict, days: int = 365) -> Optional[list]:
+    """Daily BRVM closes from Sikafinance, paged in 3-month windows."""
+    if (stock.get("exchange") or "").upper() != "BRVM":
+        return None
+    ticker = (stock.get("ticker") or "").strip().upper()
+    code = _sika_codes().get(ticker)
+    if not code:
+        logger.info("Sikafinance: no listing for %s", ticker)
+        return None
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+        "Content-Type": "application/json;charset=UTF-8",
+        "Referer": f"{_SIKA_BASE}/marches/historiques/{code}",
+        "Origin": _SIKA_BASE,
+    }
+    import time as _t
+    cutoff = (datetime.utcnow() - timedelta(days=int(days))).date()
+    end = datetime.utcnow().date()
+    by_date: dict = {}
+    empty_runs = 0
+    # 3-month pages, bounded so a silent API change can't spin forever.
+    for _ in range(int(days / 80) + 2):
+        start = max(cutoff, end - timedelta(days=88))
+        body = json.dumps({"ticker": code, "datedeb": start.isoformat(),
+                           "datefin": end.isoformat(), "xperiod": "0"}).encode()
+        try:
+            req = urllib.request.Request(
+                _SIKA_BASE + "/api/general/GetHistos", data=body, headers=headers)
+            with urllib.request.urlopen(req, timeout=25) as r:
+                payload = json.loads(r.read().decode("utf-8", errors="replace"))
+        except Exception as e:
+            logger.info("Sikafinance %s %s..%s failed: %s",
+                        code, start, end, e)
+            break
+        if payload.get("error"):
+            logger.info("Sikafinance %s rejected %s..%s: %s",
+                        code, start, end, payload["error"])
+            break
+        rows = payload.get("lst") or []
+        if not rows:
+            empty_runs += 1
+            if empty_runs >= 2:
+                break           # ran past the start of the series
+        else:
+            empty_runs = 0
+            for row in rows:
+                d, close = row.get("Date"), row.get("Close")
+                if not d or not close:
+                    continue
+                try:
+                    iso = datetime.strptime(d, "%d/%m/%Y").strftime("%Y-%m-%d")
+                    px = float(close)
+                except (ValueError, TypeError):
+                    continue
+                if px > 0:
+                    by_date[iso] = (iso, px, stock.get("currency") or "XOF")
+        if start <= cutoff:
+            break
+        end = start - timedelta(days=1)
+        _t.sleep(0.4)           # be a polite guest on a small site
+    return sorted(by_date.values()) or None
+
+
 def _backfill_aix(stock: dict, days: int = 365) -> Optional[list]:
     """Daily close history for an AIX (Astana / Kazakhstan) stock.
 
@@ -8203,6 +8420,36 @@ def _fetch_price_moniq(stock: dict) -> Optional[tuple]:
     return price, round((price / previous - 1) * 100, 2), currency, day
 
 
+def _moniq_public_session_bars(ticker, url):
+    """Follow the public page's cookie/token flow; no account or saved secrets."""
+    import http.cookiejar
+    import html
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    page_url = 'https://moniq.uz/en/investments/stocks/' + urllib.parse.quote(ticker, safe='')
+    headers = {'User-Agent':'Mozilla/5.0', 'Accept':'application/json'}
+    with opener.open(urllib.request.Request(page_url, headers=headers), timeout=25) as response:
+        page = response.read().decode('utf-8')
+    match = re.search(r'data-site-token="([^"]+)"', page)
+    if not match:
+        return None
+    headers['X-Site-Token'] = html.unescape(match[1])
+    headers['Referer'] = page_url
+    for attempt in range(2):
+        try:
+            with opener.open(urllib.request.Request(url, headers=headers), timeout=25) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            if attempt or exc.code != 401:
+                raise
+            error = json.loads(exc.read())
+            if (error.get('error') or {}).get('code') != 'site_token_expired':
+                raise
+            # This is the refresh endpoint used by Moniq's public api-fetch.js.
+            with opener.open(urllib.request.Request('https://moniq.uz/en/site-token',
+                              headers={'User-Agent':'Mozilla/5.0','Accept':'application/json'}), timeout=15) as response:
+                headers['X-Site-Token'] = json.loads(response.read())['token']
+
+
 def _backfill_moniq(stock: dict, days: int = 365) -> Optional[list]:
     """Fetch public daily UZSE bars without a Fondbozori session."""
     import math
@@ -8215,8 +8462,13 @@ def _backfill_moniq(stock: dict, days: int = 365) -> Optional[list]:
     try:
         req = urllib.request.Request(url, headers={
             "Accept": "application/json", "User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=25) as response:
-            payload = json.loads(response.read())
+        try:
+            with urllib.request.urlopen(req, timeout=25) as response:
+                payload = json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            if exc.code != 401:
+                raise
+            payload = _moniq_public_session_bars(ticker, url)
         data = payload.get("data", payload) if isinstance(payload, dict) else None
         bars = data.get("bars") if isinstance(data, dict) else None
         if not isinstance(bars, list):
@@ -8338,7 +8590,14 @@ def backfill_price_history(stock: dict, db: "Database",
     if not series and exch == "SEM":
         tried.append("SEM")
         logger.info("BACKFILL SEM interactive-graph: %s/%s", ticker, exch)
-        series = _backfill_sem(stock, days=days)
+        from mauritius import history as mcb_history
+        series, _ = mcb_history(stock, days=days)
+        if not series:
+            series = _backfill_sem(stock, days=days)
+    if not series and exch == "BRVM":
+        tried.append("Sikafinance")
+        logger.info("BACKFILL Sikafinance: %s/%s", ticker, exch)
+        series = _backfill_sikafinance(stock, days=days)
     if not series and exch in _AFX_SLUG_HISTORY:
         tried.append("AFX chart")
         logger.info("BACKFILL AFX %s chart: %s/%s",

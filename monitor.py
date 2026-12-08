@@ -1023,11 +1023,13 @@ then have them sign in again — schema auto-recreates empty.
                 # Lazy-loaded daily price history. Returned only when the
                 # client switches to Graphs mode or pulls a >90-day
                 # timescale — keeps the initial monitor.html payload small.
-                # Query param: ?days=N (default 365, capped at 1825).
+                # Query param: ?days=N (default 365, capped at 7300 — the
+                # 3Y/5Y/10Y/MAX timescales ask for deeper windows, and
+                # MAX sends the cap).
                 try:
                     params = urllib.parse.parse_qs(parsed.query)
                     days_raw = (params.get("days", ["365"])[0] or "365").strip()
-                    days = max(1, min(int(days_raw), 1825))
+                    days = max(1, min(int(days_raw), 7300))
                 except Exception:
                     days = 365
                     params = urllib.parse.parse_qs(parsed.query)
@@ -1524,7 +1526,7 @@ then have them sign in again — schema auto-recreates empty.
                     if length > 0:
                         body = json.loads(self.rfile.read(length))
                         if body.get("days"):
-                            days = max(7, min(int(body["days"]), 1825))
+                            days = max(7, min(int(body["days"]), 7300))
                         raw = body.get("tickers") or []
                         if isinstance(raw, list):
                             only_tickers = {

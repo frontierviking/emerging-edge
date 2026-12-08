@@ -18,6 +18,17 @@ already names it.
 from datetime import date as _date, timedelta as _timedelta
 
 EXCHANGE_HOLIDAYS: dict[str, list[str]] = {
+    # UZSE announcement, verified 2026-12-08: https://www.uzse.uz/boards/4451
+    'Uzbekistan': ['12-08:Constitution Day',
+                   '2026-12-31:Transferred day off'],
+    # Official 2026 MSE calendar: https://old.mse.mn/en/aboutus_en
+    'Mongolia': ['01-01:New Year', '03-08:International Womens Day',
+                '06-01:Mother and Children Day', '07-10:Naadam', '07-11:Naadam',
+                '07-12:Naadam', '07-13:Naadam', '07-14:Naadam', '07-15:Naadam',
+                '11-26:Republic Day', '12-29:Independence Day',
+                '2026-02-18:Tsagaan Sar', '2026-02-19:Tsagaan Sar',
+                '2026-02-20:Tsagaan Sar', '2026-05-31:Vesak',
+                '2026-11-10:Great Chinggis Khan Day'],
     'Argentina': ['01-01:New Year', '02-16:Carnival', '02-17:Carnival', '03-24:Memory Day', '04-02:Malvinas', '05-01:Labor Day', '05-25:May Revolution', '06-15:Güemes', '06-20:Flag Day', '07-09:Independence', '08-17:San Martín', '10-12:Diversity', '11-23:Sovereignty', '12-08:Immaculate Conception', '12-25:Christmas', '2026-04-02:Maundy Thursday', '2026-04-03:Good Friday'],
     'Australia': ['01-01:New Year', '01-26:Australia Day', '12-25:Christmas', '12-26:Boxing Day', '12-28:Boxing Day Obs', '2026-04-03:Good Friday', '2026-04-06:Easter Monday', '2026-04-25:ANZAC Day', '2026-06-08:King Birthday'],
     'Austria': ['01-01:New Year', '01-06:Epiphany', '05-01:Labor Day', '08-15:Assumption', '10-26:National Day', '11-01:All Saints', '12-08:Immaculate Conception', '12-24:Christmas Eve', '12-25:Christmas', '12-26:St Stephen', '12-31:New Year Eve', '2026-04-03:Good Friday', '2026-04-06:Easter Monday', '2026-05-14:Ascension'],
@@ -86,6 +97,8 @@ EXCHANGE_HOLIDAYS: dict[str, list[str]] = {
 # safe direction — a needless fetch costs a second, a wrongly-skipped
 # fetch leaves a stale price).
 EXCHANGE_COUNTRY: dict[str, str] = {
+    'UZSE': 'Uzbekistan',
+    'MSE': 'Mongolia',
     'ADX': 'UAE',
     'AMEX': 'US',
     'ASX': 'Australia',
@@ -266,3 +279,11 @@ def holiday_name(exchange: str, d: _date):
 
 def is_holiday(exchange: str, d: _date) -> bool:
     return holiday_name(exchange, d) is not None
+
+
+# Explicit exchange-announced weekend sessions; never infer these from
+# a general government working-day calendar. Shared with the dashboard.
+EXTRA_TRADING_DAYS = {'Uzbekistan': ['2026-12-12']}
+
+def is_extra_trading_day(exchange: str, d: _date) -> bool:
+    return d.isoformat() in EXTRA_TRADING_DAYS.get(_country_for(exchange), [])
